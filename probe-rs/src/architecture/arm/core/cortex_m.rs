@@ -146,7 +146,7 @@ impl IdPfr1 {
 }
 
 pub(crate) fn read_core_reg(
-    memory: &mut dyn ArmMemoryInterface,
+    memory: &mut (impl ArmMemoryInterface + ?Sized),
     addr: RegisterId,
 ) -> Result<u32, ArmError> {
     let mut dcrsr_val = Dcrsr(0);
@@ -522,7 +522,7 @@ pub(crate) fn is_bkpt_at(core: &mut dyn CoreInterface, address: u64) -> bool {
 }
 
 fn wait_for_core_register_transfer(
-    memory: &mut dyn ArmMemoryInterface,
+    memory: &mut (impl ArmMemoryInterface + ?Sized),
     timeout: Duration,
 ) -> Result<(), ArmError> {
     // now we have to poll the dhcsr register, until the dhcsr.s_regrdy bit is set
@@ -580,6 +580,19 @@ mod tests {
             }
         }
         call(&mut probe).unwrap();
+    }
+
+    #[test]
+    fn register_snapshot_stops_on_the_first_error() {
+        let mut probe = MockProbe::new(0);
+        probe.expected_write(0xE000_EDF4, 0);
+        probe.expected_read(DHCSR, 1 << 16);
+        probe.expected_read(0xE000_EDF8, 42);
+        probe.expected_error(0xE000_EDF4, false, ArmError::Timeout);
+        assert!(matches!(
+            probe.read_cortex_m_registers(),
+            Err(ArmError::Timeout)
+        ));
     }
 
     #[test]
