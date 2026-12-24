@@ -27,7 +27,7 @@ use crate::{
 
 use scroll::{BE, LE, Pread, Pwrite};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
 
@@ -72,6 +72,7 @@ impl ProbeFactory for StLinkFactory {
             swo_enabled: false,
 
             opened_aps: vec![],
+            memory_aps: BTreeMap::new(),
             reset_line: ResetLine::default(),
         };
 
@@ -99,6 +100,9 @@ pub struct StLink<D: StLinkUsb> {
 
     /// List of opened APs
     opened_aps: Vec<u8>,
+
+    /// Initialized APs for consecutive reads. ST-Link selects the transfer width itself.
+    memory_aps: BTreeMap<FullyQualifiedApAddress, MemoryAp>,
 
     reset_line: ResetLine,
 }
@@ -861,13 +865,15 @@ impl<D: StLinkUsb> StLink<D> {
             0, // Maximum address for DAP registers is 0xFC
         ];
         let mut buf = [0; 8];
-        retry_on_wait(|| self.send_jtag_command(cmd, &[], &mut buf, TIMEOUT))?;
+        retry_on_wait(|| self.send_jtag_command(cmd, &[], &mut buf, TIMEOUT))
+            .inspect_err(|_| self.memory_aps.clear())?;
         // Unwrap is ok!
         Ok(buf[4..8].pread_with(0, LE).unwrap())
     }
 
     /// Writes a value to the DAP register on the specified port and address.
     fn write_register(&mut self, port: u16, addr: u8, value: u32) -> Result<(), DebugProbeError> {
+        self.memory_aps.clear();
         let port = port.to_le_bytes();
         let bytes = value.to_le_bytes();
 
@@ -888,6 +894,22 @@ impl<D: StLinkUsb> StLink<D> {
         retry_on_wait(|| self.send_jtag_command(cmd, &[], &mut buf, TIMEOUT))?;
 
         Ok(())
+    }
+
+    fn transfer_memory(
+        &mut self,
+        command: &[u8],
+        write_data: &[u8],
+        read_data: &mut [u8],
+    ) -> Result<(), StlinkError> {
+        let result = retry_on_wait(|| {
+            self.device.write(command, write_data, read_data, TIMEOUT)?;
+            self.get_last_rw_status()
+        });
+        if !write_data.is_empty() || result.is_err() {
+            self.memory_aps.clear();
+        }
+        result
     }
 
     // Limit log verbosity to "trace", to avoid spamming the log with read/write operations.
@@ -920,16 +942,8 @@ impl<D: StLinkUsb> StLink<D> {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_READMEM_32BIT, address, data.len(), apsel),
-                &[],
-                data,
-                TIMEOUT,
-            )?;
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_READMEM_32BIT, address, data.len(), apsel);
+        self.transfer_memory(&cmd, &[], data)?;
 
         tracing::trace!("Read ok");
 
@@ -961,16 +975,8 @@ impl<D: StLinkUsb> StLink<D> {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_READMEM_16BIT, address, data.len(), apsel),
-                &[],
-                data,
-                TIMEOUT,
-            )?;
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_READMEM_16BIT, address, data.len(), apsel);
+        self.transfer_memory(&cmd, &[], data)?;
 
         tracing::trace!("Read ok");
 
@@ -1016,20 +1022,9 @@ impl<D: StLinkUsb> StLink<D> {
 
         tracing::trace!("Read mem 8 bit, address={:08x}, length={}", address, length);
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_READMEM_8BIT, address, length as usize, apsel),
-                &[],
-                &mut receive_buffer,
-                TIMEOUT,
-            )?;
-
-            if length == 1 {
-                receive_buffer.resize(length as usize, 0)
-            }
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_READMEM_8BIT, address, length as usize, apsel);
+        self.transfer_memory(&cmd, &[], &mut receive_buffer)?;
+        receive_buffer.truncate(length as usize);
 
         Ok(receive_buffer)
     }
@@ -1065,16 +1060,8 @@ impl<D: StLinkUsb> StLink<D> {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_WRITEMEM_32BIT, address, data.len(), apsel),
-                data,
-                &mut [],
-                TIMEOUT,
-            )?;
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_WRITEMEM_32BIT, address, data.len(), apsel);
+        self.transfer_memory(&cmd, data, &mut [])?;
 
         Ok(())
     }
@@ -1105,16 +1092,8 @@ impl<D: StLinkUsb> StLink<D> {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_WRITEMEM_16BIT, address, data.len(), apsel),
-                data,
-                &mut [],
-                TIMEOUT,
-            )?;
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_WRITEMEM_16BIT, address, data.len(), apsel);
+        self.transfer_memory(&cmd, data, &mut [])?;
 
         Ok(())
     }
@@ -1147,16 +1126,8 @@ impl<D: StLinkUsb> StLink<D> {
             );
         }
 
-        retry_on_wait(|| {
-            self.device.write(
-                &memory_command(commands::JTAG_WRITEMEM_8BIT, address, data.len(), apsel),
-                data,
-                &mut [],
-                TIMEOUT,
-            )?;
-
-            self.get_last_rw_status()
-        })?;
+        let cmd = memory_command(commands::JTAG_WRITEMEM_8BIT, address, data.len(), apsel);
+        self.transfer_memory(&cmd, data, &mut [])?;
 
         Ok(())
     }
@@ -1456,6 +1427,7 @@ impl DapAccess for StlinkArmDebug {
 
 impl ArmDebugInterface for StlinkArmDebug {
     fn driver_mut(&mut self) -> Option<&mut dyn DebugProbe> {
+        self.probe.memory_aps.clear();
         Some(self.probe.as_mut())
     }
 
@@ -1463,7 +1435,17 @@ impl ArmDebugInterface for StlinkArmDebug {
         &mut self,
         access_port: &FullyQualifiedApAddress,
     ) -> Result<Box<dyn ArmMemoryInterface + '_>, ArmError> {
-        let mem_ap = MemoryAp::new(self, access_port)?;
+        let mem_ap = match self.probe.memory_aps.get(access_port) {
+            Some(ap) => ap.clone(),
+            None => {
+                // Keep other APs across the CSW write only if setup succeeds.
+                let mut aps = std::mem::take(&mut self.probe.memory_aps);
+                let ap = MemoryAp::new(self, access_port)?;
+                aps.insert(access_port.clone(), ap.clone());
+                self.probe.memory_aps = aps;
+                ap
+            }
+        };
         let interface = StLinkMemoryInterface {
             probe: self,
             current_ap: mem_ap,
@@ -1481,7 +1463,8 @@ impl ArmDebugInterface for StlinkArmDebug {
         Ok(self.access_ports.clone())
     }
 
-    fn close(self: Box<Self>) -> Probe {
+    fn close(mut self: Box<Self>) -> Probe {
+        self.probe.memory_aps.clear();
         Probe::from_attached_probe(self.probe)
     }
 
@@ -1499,6 +1482,7 @@ impl ArmDebugInterface for StlinkArmDebug {
     }
 
     fn reinitialize(&mut self) -> Result<(), ArmError> {
+        self.probe.memory_aps.clear();
         Ok(())
     }
 }
@@ -1517,6 +1501,7 @@ impl SwdSequence for StlinkArmDebug {
         pin_select: u32,
         pin_wait: u32,
     ) -> Result<u32, DebugProbeError> {
+        self.probe.memory_aps.clear();
         self.probe.swj_pins(pin_out, pin_select, pin_wait)
     }
 }
@@ -1931,7 +1916,7 @@ fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, 
 mod test {
     use super::*;
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct MockUsb {
         hw_version: u8,
         jtag_version: u8,
@@ -1953,6 +1938,7 @@ mod test {
                 jtag_speed_khz: 0,
                 swo_enabled: false,
                 opened_aps: vec![],
+                memory_aps: BTreeMap::new(),
                 reset_line: ResetLine::default(),
             }
         }
@@ -1990,6 +1976,10 @@ mod test {
                     read_data.pwrite(self.target_voltage_a0, 4).unwrap();
                     Ok(())
                 }
+                commands::JTAG_COMMAND if read_data.is_empty() => Ok(()),
+                commands::JTAG_COMMAND if cmd[1] == commands::JTAG_READMEM_32BIT && cmd[2] == 4 => {
+                    Err(StlinkError::Usb(std::io::ErrorKind::TimedOut.into()))
+                }
                 commands::JTAG_COMMAND => {
                     // Return a status of OK for JTAG commands
                     read_data[0] = 0x80;
@@ -2010,6 +2000,26 @@ mod test {
         ) -> Result<usize, StlinkError> {
             unimplemented!("Not implemented for MockUSB")
         }
+    }
+
+    #[test]
+    fn writes_and_failed_reads_invalidate_memory_aps() {
+        use crate::architecture::arm::core::mock::RecordingDap;
+
+        let mut probe = MockUsb::default().build();
+        let address = FullyQualifiedApAddress::v1_with_default_dp(0);
+        let mut dap = RecordingDap::new(&[0x2477_0011, 0, 0]);
+        let ap = MemoryAp::new(&mut dap, &address).unwrap();
+
+        probe.memory_aps.insert(address.clone(), ap.clone());
+        probe.read_mem_32bit(0, &mut [0; 4], 0).unwrap();
+        assert!(probe.memory_aps.contains_key(&address));
+        probe.write_mem_32bit(0, &[0; 4], 0).unwrap();
+        assert!(probe.memory_aps.is_empty());
+
+        probe.memory_aps.insert(address, ap);
+        assert!(probe.read_mem_32bit(4, &mut [0; 4], 0).is_err());
+        assert!(probe.memory_aps.is_empty());
     }
 
     #[test]
