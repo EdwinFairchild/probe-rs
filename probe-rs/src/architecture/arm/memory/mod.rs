@@ -52,8 +52,7 @@ pub trait ArmMemoryInterface: MemoryInterface<ArmError> {
 
     /// Read R0 through R15 and xPSR, in that order, from a halted Cortex-M core.
     ///
-    /// The caller must keep the core halted. The default implementation reads each
-    /// register separately and returns the first error without a partial snapshot.
+    /// Keep the core halted until the read completes.
     fn read_cortex_m_registers(&mut self) -> Result<[u32; 17], ArmError> {
         let mut registers = [0; 17];
         for (index, value) in registers.iter_mut().enumerate() {

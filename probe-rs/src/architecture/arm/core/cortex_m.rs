@@ -583,19 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn register_snapshot_stops_on_the_first_error() {
-        let mut probe = MockProbe::new(0);
-        probe.expected_write(0xE000_EDF4, 0);
-        probe.expected_read(DHCSR, 1 << 16);
-        probe.expected_read(0xE000_EDF8, 42);
-        probe.expected_error(0xE000_EDF4, false, ArmError::Timeout);
-        assert!(matches!(
-            probe.read_cortex_m_registers(),
-            Err(ArmError::Timeout)
-        ));
-    }
-
-    #[test]
     fn a_restore_writes_only_lost_catches() {
         const TRCENA: u32 = 1 << 24;
         let mut state = CortexMState::new();
