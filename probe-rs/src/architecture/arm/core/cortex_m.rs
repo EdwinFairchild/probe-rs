@@ -146,7 +146,7 @@ impl IdPfr1 {
 }
 
 pub(crate) fn read_core_reg(
-    memory: &mut dyn ArmMemoryInterface,
+    memory: &mut (impl ArmMemoryInterface + ?Sized),
     addr: RegisterId,
 ) -> Result<u32, ArmError> {
     let mut dcrsr_val = Dcrsr(0);
@@ -522,7 +522,7 @@ pub(crate) fn is_bkpt_at(core: &mut dyn CoreInterface, address: u64) -> bool {
 }
 
 fn wait_for_core_register_transfer(
-    memory: &mut dyn ArmMemoryInterface,
+    memory: &mut (impl ArmMemoryInterface + ?Sized),
     timeout: Duration,
 ) -> Result<(), ArmError> {
     // now we have to poll the dhcsr register, until the dhcsr.s_regrdy bit is set

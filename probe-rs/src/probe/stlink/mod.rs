@@ -809,14 +809,14 @@ impl<D: StLinkUsb> StLink<D> {
 
     #[tracing::instrument(level = "trace", skip(self))]
     fn get_last_rw_status(&mut self) -> Result<(), StlinkError> {
-        let mut receive_buffer = [0u8; 12];
-
-        let result = self.send_jtag_command(
+        self.read_debug_response(
             &[commands::JTAG_COMMAND, commands::JTAG_GETLASTRWSTATUS2],
-            &[],
-            &mut receive_buffer,
-            TIMEOUT,
-        );
+            &mut [0; 12],
+        )
+    }
+
+    fn read_debug_response(&mut self, cmd: &[u8], reply: &mut [u8]) -> Result<(), StlinkError> {
+        let result = self.send_jtag_command(cmd, &[], reply, TIMEOUT);
 
         if let Err(error @ StlinkError::CommandFailed(_)) = &result
             && !is_wait_error(error)
@@ -846,6 +846,18 @@ impl<D: StLinkUsb> StLink<D> {
         if let Err(error) = self.write_register(DP_PORT, Abort::ADDRESS.into(), abort.into()) {
             tracing::warn!("Failed to clear the sticky errors: {error}");
         }
+    }
+
+    fn read_core_registers(&mut self, apsel: u8) -> Result<[u32; 17], DebugProbeError> {
+        self.select_ap(apsel)?;
+        let cmd = &[commands::JTAG_COMMAND, commands::JTAG_READ_ALL_REGS, apsel];
+        // ST-Link APIv2 READALLREGS returns a status word followed by 21 registers.
+        let mut reply = [0; 88];
+        retry_on_wait(|| self.read_debug_response(cmd, &mut reply))?;
+
+        Ok(std::array::from_fn(|i| {
+            reply.pread_with(4 + i * 4, LE).unwrap()
+        }))
     }
 
     /// Reads the DAP register on the specified port and address.
@@ -1878,6 +1890,11 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 }
 
 impl ArmMemoryInterface for StLinkMemoryInterface<'_> {
+    fn read_cortex_m_registers(&mut self) -> Result<[u32; 17], ArmError> {
+        let apsel = self.current_ap.ap_address().ap_v1()?;
+        Ok(self.probe.probe.read_core_registers(apsel)?)
+    }
+
     fn base_address(&mut self) -> Result<u64, ArmError> {
         self.current_ap.base_address(self.probe)
     }
@@ -1931,7 +1948,7 @@ fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, 
 mod test {
     use super::*;
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct MockUsb {
         hw_version: u8,
         jtag_version: u8,
@@ -1939,6 +1956,7 @@ mod test {
 
         target_voltage_a0: f32,
         _target_voltage_a1: f32,
+        commands: Vec<u8>,
     }
 
     impl MockUsb {
@@ -1966,6 +1984,9 @@ mod test {
             read_data: &mut [u8],
             _timeout: Duration,
         ) -> Result<(), StlinkError> {
+            if cmd[0] == commands::JTAG_COMMAND {
+                self.commands.push(cmd[1]);
+            }
             match cmd[0] {
                 commands::GET_VERSION => {
                     // GET_VERSION response structure:
@@ -1988,6 +2009,14 @@ mod test {
                 commands::GET_TARGET_VOLTAGE => {
                     read_data.pwrite(self.target_voltage_a0, 0).unwrap();
                     read_data.pwrite(self.target_voltage_a0, 4).unwrap();
+                    Ok(())
+                }
+                commands::JTAG_COMMAND if cmd[1] == commands::JTAG_READ_ALL_REGS => {
+                    assert_eq!(read_data.len(), 88);
+                    read_data[0] = if cmd[2] == 3 { 0x80 } else { 0x11 };
+                    for (i, word) in read_data[4..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *word = (0x12340000 + i as u32).to_le_bytes();
+                    }
                     Ok(())
                 }
                 commands::JTAG_COMMAND => {
@@ -2013,6 +2042,21 @@ mod test {
     }
 
     #[test]
+    fn read_core_registers_on_nonzero_ap() {
+        let mut probe = MockUsb::default().build();
+        probe.hw_version = 3;
+        let registers = probe.read_core_registers(3).unwrap();
+        assert_eq!(registers, std::array::from_fn(|i| 0x12340000 + i as u32));
+        probe.select_ap(0).unwrap();
+        probe.device.commands.clear();
+        assert!(probe.read_core_registers(0).is_err());
+        assert_eq!(
+            probe.device.commands,
+            [commands::JTAG_READ_ALL_REGS, commands::JTAG_WRITE_DAP_REG]
+        );
+    }
+
+    #[test]
     fn detect_old_firmware() {
         // Test that the init function detects old, unsupported firmware.
 
@@ -2023,6 +2067,7 @@ mod test {
 
             target_voltage_a0: 1.0,
             _target_voltage_a1: 2.0,
+            commands: vec![],
         };
 
         let mut probe = usb_mock.build();
@@ -2046,6 +2091,7 @@ mod test {
             swim_version: 0,
             target_voltage_a0: 1.0,
             _target_voltage_a1: 2.0,
+            commands: vec![],
         };
 
         let mut probe = usb_mock.build();
@@ -2071,6 +2117,7 @@ mod test {
             swim_version: 0,
             target_voltage_a0: 1.0,
             _target_voltage_a1: 2.0,
+            commands: vec![],
         };
 
         let mut probe = usb_mock.build();

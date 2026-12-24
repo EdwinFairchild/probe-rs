@@ -32,6 +32,7 @@ pub mod commands {
     pub const JTAG_WRITE_DEBUG_REG: u8 = 0x35;
     pub const JTAG_READ_DEBUG_REG: u8 = 0x36;
 
+    pub const JTAG_READ_ALL_REGS: u8 = 0x3a;
     pub const JTAG_GETLASTRWSTATUS2: u8 = 0x3e; // From V2J15
     pub const JTAG_DRIVE_NRST: u8 = 0x3c;
     pub const SWO_START_TRACE_RECEPTION: u8 = 0x40;
