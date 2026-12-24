@@ -27,7 +27,7 @@ use crate::{
 
 use scroll::{BE, LE, Pread, Pwrite};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
 
@@ -72,6 +72,7 @@ impl ProbeFactory for StLinkFactory {
             swo_enabled: false,
 
             opened_aps: vec![],
+            memory_aps: BTreeMap::new(),
             reset_line: ResetLine::default(),
         };
 
@@ -99,6 +100,9 @@ pub struct StLink<D: StLinkUsb> {
 
     /// List of opened APs
     opened_aps: Vec<u8>,
+
+    /// Initialized APs for consecutive reads. ST-Link selects the transfer width itself.
+    memory_aps: BTreeMap<FullyQualifiedApAddress, MemoryAp>,
 
     reset_line: ResetLine,
 }
@@ -861,13 +865,15 @@ impl<D: StLinkUsb> StLink<D> {
             0, // Maximum address for DAP registers is 0xFC
         ];
         let mut buf = [0; 8];
-        retry_on_wait(|| self.send_jtag_command(cmd, &[], &mut buf, TIMEOUT))?;
+        retry_on_wait(|| self.send_jtag_command(cmd, &[], &mut buf, TIMEOUT))
+            .inspect_err(|_| self.memory_aps.clear())?;
         // Unwrap is ok!
         Ok(buf[4..8].pread_with(0, LE).unwrap())
     }
 
     /// Writes a value to the DAP register on the specified port and address.
     fn write_register(&mut self, port: u16, addr: u8, value: u32) -> Result<(), DebugProbeError> {
+        self.memory_aps.clear();
         let port = port.to_le_bytes();
         let bytes = value.to_le_bytes();
 
@@ -929,7 +935,8 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .inspect_err(|_| self.memory_aps.clear())?;
 
         tracing::trace!("Read ok");
 
@@ -970,7 +977,8 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .inspect_err(|_| self.memory_aps.clear())?;
 
         tracing::trace!("Read ok");
 
@@ -1029,7 +1037,8 @@ impl<D: StLinkUsb> StLink<D> {
             }
 
             self.get_last_rw_status()
-        })?;
+        })
+        .inspect_err(|_| self.memory_aps.clear())?;
 
         Ok(receive_buffer)
     }
@@ -1045,6 +1054,7 @@ impl<D: StLinkUsb> StLink<D> {
             return Ok(());
         }
 
+        self.memory_aps.clear();
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_32bit");
@@ -1090,6 +1100,7 @@ impl<D: StLinkUsb> StLink<D> {
             return Ok(());
         }
 
+        self.memory_aps.clear();
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_16bit");
@@ -1130,6 +1141,7 @@ impl<D: StLinkUsb> StLink<D> {
             return Ok(());
         }
 
+        self.memory_aps.clear();
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_8bit");
@@ -1456,6 +1468,7 @@ impl DapAccess for StlinkArmDebug {
 
 impl ArmDebugInterface for StlinkArmDebug {
     fn driver_mut(&mut self) -> Option<&mut dyn DebugProbe> {
+        self.probe.memory_aps.clear();
         Some(self.probe.as_mut())
     }
 
@@ -1463,7 +1476,17 @@ impl ArmDebugInterface for StlinkArmDebug {
         &mut self,
         access_port: &FullyQualifiedApAddress,
     ) -> Result<Box<dyn ArmMemoryInterface + '_>, ArmError> {
-        let mem_ap = MemoryAp::new(self, access_port)?;
+        let mem_ap = match self.probe.memory_aps.get(access_port) {
+            Some(ap) => ap.clone(),
+            None => {
+                // Keep other APs across the CSW write only if setup succeeds.
+                let mut aps = std::mem::take(&mut self.probe.memory_aps);
+                let ap = MemoryAp::new(self, access_port)?;
+                aps.insert(access_port.clone(), ap.clone());
+                self.probe.memory_aps = aps;
+                ap
+            }
+        };
         let interface = StLinkMemoryInterface {
             probe: self,
             current_ap: mem_ap,
@@ -1481,7 +1504,8 @@ impl ArmDebugInterface for StlinkArmDebug {
         Ok(self.access_ports.clone())
     }
 
-    fn close(self: Box<Self>) -> Probe {
+    fn close(mut self: Box<Self>) -> Probe {
+        self.probe.memory_aps.clear();
         Probe::from_attached_probe(self.probe)
     }
 
@@ -1499,6 +1523,7 @@ impl ArmDebugInterface for StlinkArmDebug {
     }
 
     fn reinitialize(&mut self) -> Result<(), ArmError> {
+        self.probe.memory_aps.clear();
         Ok(())
     }
 }
@@ -1517,6 +1542,7 @@ impl SwdSequence for StlinkArmDebug {
         pin_select: u32,
         pin_wait: u32,
     ) -> Result<u32, DebugProbeError> {
+        self.probe.memory_aps.clear();
         self.probe.swj_pins(pin_out, pin_select, pin_wait)
     }
 }
@@ -1953,6 +1979,7 @@ mod test {
                 jtag_speed_khz: 0,
                 swo_enabled: false,
                 opened_aps: vec![],
+                memory_aps: BTreeMap::new(),
                 reset_line: ResetLine::default(),
             }
         }
